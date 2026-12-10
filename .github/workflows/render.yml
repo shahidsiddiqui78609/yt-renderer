@@ -1,0 +1,67 @@
+name: Render YouTube video
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Unique job id (n8n sends yt-<execution id>)"
+        required: true
+        type: string
+      payload:
+        description: "Render request JSON from n8n (title, scenes, short_scenes, voice, thumbnail_text, thumbnail_query)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: render-${{ inputs.job_id }}
+  cancel-in-progress: false
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      JOB_ID: ${{ inputs.job_id }}
+      PAYLOAD: ${{ inputs.payload }}
+      PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install ffmpeg and fonts
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
+
+      - name: Install Python packages
+        run: pip install edge-tts requests pillow
+
+      - name: Render video
+        run: |
+          printf '%s' "$PAYLOAD" > request.json
+          python render.py request.json "$JOB_ID" out
+
+      - name: Publish files as a release
+        run: |
+          gh release create "$JOB_ID" out/long.mp4 out/short.mp4 out/thumb.jpg \
+            --title "$JOB_ID" --notes "Rendered by n8n YouTube automation"
+          # result.json goes up last: n8n waits for this file, so the videos are ready when it appears
+          gh release upload "$JOB_ID" out/result.json
+
+      - name: Delete releases older than 3 days
+        if: always()
+        run: |
+          cutoff=$(date -u -d '3 days ago' +%s)
+          gh release list --limit 100 --json tagName,createdAt \
+            --jq '.[] | "\(.tagName) \(.createdAt)"' | while read -r tag created; do
+            if [ "$(date -u -d "$created" +%s)" -lt "$cutoff" ]; then
+              gh release delete "$tag" --yes --cleanup-tag || true
+            fi
+          done
