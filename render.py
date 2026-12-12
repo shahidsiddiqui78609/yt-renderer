@@ -28,6 +28,63 @@ PEXELS_KEY = os.getenv("PEXELS_API_KEY", "")
 FONT = os.getenv("FONT_PATH", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")
 PAD = 0.3  # seconds of silence after each scene
 
+# Visual style: "cartoon" = free AI cartoon images (Pollinations), "stock" = Pexels clips
+STYLE = os.getenv("VIDEO_STYLE", "cartoon").lower()
+POLL_TOKEN = os.getenv("POLLINATIONS_TOKEN", "")  # optional free key: faster, no watermark
+POLL_GAP = 6 if POLL_TOKEN else 16  # seconds between requests (anonymous limit ~1 per 15 s)
+MASCOT = os.getenv(
+    "CARTOON_MASCOT",
+    "a friendly young Indian web developer cartoon character with short black hair, "
+    "round glasses, a bright blue hoodie with a small AGN logo, big expressive eyes",
+)
+CARTOON_STYLE = (
+    "2D flat vector cartoon illustration, explainer video style, bold clean outlines, "
+    "bright cheerful colors, simple modern background, soft shadows, high quality, "
+    "no text, no letters, no words, no watermark"
+)
+_last_poll = [0.0]
+
+
+def cartoon_image(scene_desc: str, dest: Path, w: int, h: int, seed: int):
+    """Generate one cartoon image with Pollinations (free). Returns path or None."""
+    prompt = f"{MASCOT}. Scene: {scene_desc}. {CARTOON_STYLE}"[:900]
+    url = "https://image.pollinations.ai/prompt/" + requests.utils.quote(prompt, safe="")
+    params = {"width": w, "height": h, "seed": seed, "model": "flux",
+              "nologo": "true", "private": "true", "enhance": "false"}
+    headers = {"Authorization": f"Bearer {POLL_TOKEN}"} if POLL_TOKEN else {}
+    for attempt in range(5):
+        wait = POLL_GAP - (time.time() - _last_poll[0])
+        if wait > 0:
+            time.sleep(wait)
+        _last_poll[0] = time.time()
+        try:
+            r = requests.get(url, params=params, headers=headers, timeout=180)
+            if r.status_code == 200 and r.headers.get("content-type", "").startswith("image"):
+                dest.write_bytes(r.content)
+                Image.open(dest).convert("RGB").save(dest, "JPEG", quality=92)
+                return dest
+            print(f"pollinations {r.status_code} (try {attempt + 1})", flush=True)
+            if r.status_code == 429:
+                time.sleep(20 * (attempt + 1))
+        except Exception as e:
+            print("pollinations error:", e, flush=True)
+            time.sleep(10)
+    return None
+
+
+def image_segment(img: Path, audio: Path, length: float, w: int, h: int, out: Path, zoom_in=True):
+    """Still cartoon image with a slow Ken Burns zoom, plus narration audio."""
+    frames = max(1, int(length * 30) + 1)
+    z = "min(zoom+0.0007,1.18)" if zoom_in else "if(lte(on,1),1.18,max(zoom-0.0007,1.0))"
+    vf = (f"scale={w * 2}:{h * 2}:force_original_aspect_ratio=increase,crop={w * 2}:{h * 2},"
+          f"zoompan=z='{z}':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s={w}x{h}:fps=30,"
+          f"setsar=1")
+    run(["ffmpeg", "-y", "-loop", "1", "-i", str(img), "-i", str(audio), "-t", f"{length:.3f}",
+         "-vf", vf, "-af", f"apad=pad_dur={PAD}",
+         "-map", "0:v", "-map", "1:a",
+         "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
+         "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-shortest", str(out)])
+
 
 def run(cmd):
     p = subprocess.run(cmd, capture_output=True, text=True)
@@ -109,10 +166,12 @@ def concat(files, out: Path, max_seconds=None):
     lst.unlink(missing_ok=True)
 
 
-def thumbnail(text: str, query: str, out: Path):
+def thumbnail(text: str, query: str, out: Path, bg: Path = None):
     W, H = 1280, 720
     img = None
-    if PEXELS_KEY:
+    if bg and bg.exists():
+        img = ImageOps.fit(Image.open(bg).convert("RGB"), (W, H))
+    if img is None and PEXELS_KEY:
         try:
             r = requests.get("https://api.pexels.com/v1/search",
                              headers={"Authorization": PEXELS_KEY},
@@ -172,21 +231,39 @@ def render(req: dict, job: str, out_dir: Path):
         a = max(0, min(short_scenes[0] if short_scenes else 0, n - 1))
         b = max(a, min(short_scenes[1] if len(short_scenes) > 1 else a + 2, n - 1))
 
+        base_seed = random.randint(1, 10_000_000)
         used, lengths, long_segs, short_segs = set(), [], [], []
+        first_img = None
+        print(f"style: {STYLE}", flush=True)
         for i, sc in enumerate(scenes):
             print(f"scene {i + 1}/{n}", flush=True)
             audio = work / f"a{i}.mp3"
             tts(sc["narration"], voice, audio)
             length = duration(audio) + PAD
             lengths.append(length)
-            clip = pexels_clip(sc.get("visual_query") or "technology", work / f"c{i}.mp4", used)
+            desc = sc.get("visual_query") or "explaining website, SEO and automation services"
+
+            img_l = img_s = clip = None
+            if STYLE == "cartoon":
+                img_l = cartoon_image(desc, work / f"i{i}.jpg", 1344, 768, base_seed + i)
+                if a <= i <= b:
+                    img_s = cartoon_image(desc, work / f"v{i}.jpg", 768, 1344, base_seed + i)
+                first_img = first_img or img_l
+            if img_l is None:  # cartoon failed or stock style: fall back to Pexels clip
+                clip = pexels_clip(desc, work / f"c{i}.mp4", used)
 
             ls = work / f"l{i}.mp4"
-            segment(clip, audio, length, 1920, 1080, ls)
+            if img_l:
+                image_segment(img_l, audio, length, 1920, 1080, ls, zoom_in=(i % 2 == 0))
+            else:
+                segment(clip, audio, length, 1920, 1080, ls)
             long_segs.append(ls.resolve())
             if a <= i <= b:
                 ss = work / f"s{i}.mp4"
-                segment(clip, audio, length, 1080, 1920, ss)
+                if img_s or img_l:
+                    image_segment(img_s or img_l, audio, length, 1080, 1920, ss, zoom_in=(i % 2 == 0))
+                else:
+                    segment(clip, audio, length, 1080, 1920, ss)
                 short_segs.append(ss.resolve())
 
         starts, t = [], 0.0
@@ -197,7 +274,8 @@ def render(req: dict, job: str, out_dir: Path):
         concat(long_segs, out_dir / "long.mp4")
         concat(short_segs, out_dir / "short.mp4", max_seconds=59)
         thumbnail(req.get("thumbnail_text") or req.get("title", ""),
-                  req.get("thumbnail_query") or "technology", out_dir / "thumb.jpg")
+                  req.get("thumbnail_query") or "technology", out_dir / "thumb.jpg",
+                  bg=first_img)
 
         result = {
             "job_id": job,

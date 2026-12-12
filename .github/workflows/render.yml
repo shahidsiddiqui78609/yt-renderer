@@ -27,6 +27,8 @@ jobs:
       JOB_ID: ${{ inputs.job_id }}
       PAYLOAD: ${{ inputs.payload }}
       PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
+      POLLINATIONS_TOKEN: ${{ secrets.POLLINATIONS_TOKEN }}
+      VIDEO_STYLE: cartoon
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
