@@ -233,7 +233,7 @@ def render(req: dict, job: str, out_dir: Path):
 
         base_seed = random.randint(1, 10_000_000)
         used, lengths, long_segs, short_segs = set(), [], [], []
-        first_img = None
+        first_img = last_img = None
         print(f"style: {STYLE}", flush=True)
         for i, sc in enumerate(scenes):
             print(f"scene {i + 1}/{n}", flush=True)
@@ -248,6 +248,11 @@ def render(req: dict, job: str, out_dir: Path):
                 img_l = cartoon_image(desc, work / f"i{i}.jpg", 1344, 768, base_seed + i)
                 if a <= i <= b:
                     img_s = cartoon_image(desc, work / f"v{i}.jpg", 768, 1344, base_seed + i)
+                if img_l is None and last_img is not None:
+                    print(f"scene {i + 1}: cartoon failed, reusing previous cartoon", flush=True)
+                    img_l = last_img
+                if img_l is not None:
+                    last_img = img_l
                 first_img = first_img or img_l
             if img_l is None:  # cartoon failed or stock style: fall back to Pexels clip
                 clip = pexels_clip(desc, work / f"c{i}.mp4", used)
